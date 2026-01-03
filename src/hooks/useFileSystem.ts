@@ -16,7 +16,8 @@ interface FileSystemAccessWindow extends Window {
 }
 
 // Extend FileSystemDirectoryHandle with async iterator
-interface ExtendedFileSystemDirectoryHandle extends FileSystemDirectoryHandle {
+// Using Omit to avoid type conflicts with built-in iterator methods
+interface ExtendedFileSystemDirectoryHandle extends Omit<FileSystemDirectoryHandle, 'values' | 'entries'> {
   values(): AsyncIterableIterator<FileSystemHandle>;
   entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
 }

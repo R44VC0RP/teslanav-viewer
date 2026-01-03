@@ -8,6 +8,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -81,8 +82,11 @@ function Map({ children, style, ...props }: MapProps) {
       attributionControl: {
         compact: true,
       },
+      // Enable preserveDrawingBuffer for canvas capture/export
+      // Cast needed because MapLibre types don't include this WebGL context option
+      preserveDrawingBuffer: true,
       ...propsRef.current,
-    });
+    } as MapLibreGL.MapOptions);
 
     const styleDataHandler = () => setIsStyleLoaded(true);
     const loadHandler = () => setIsLoaded(true);

@@ -5,6 +5,8 @@ import { FloatingHUD } from './FloatingHUD';
 import { Map, MapMarker, MarkerContent, MapRoute, useMap } from '@/components/ui/map';
 import { cn } from '@/lib/utils';
 import type { TeslaCamEvent, SeiMetadata } from '@/types/telemetry';
+import { createVideoExporter, downloadBlob, isWebCodecsSupported, type ExportProgress, type ExportOptions } from '@/lib/video-exporter';
+import { renderHUDToCanvas } from '@/lib/hud-canvas-renderer';
 
 interface ContentModeProps {
   event: TeslaCamEvent | null;
@@ -21,6 +23,8 @@ export interface ContentModeRef {
   pause: () => void;
   seek: (time: number) => void;
   setPlaybackRate: (rate: number) => void;
+  exportVideo: (options: ExportOptions, onProgress?: (progress: ExportProgress) => void) => Promise<void>;
+  getDuration: () => number;
 }
 
 export const ContentMode = forwardRef<ContentModeRef, ContentModeProps>(
@@ -29,6 +33,8 @@ export const ContentMode = forwardRef<ContentModeRef, ContentModeProps>(
     const backVideoRef = useRef<HTMLVideoElement>(null);
     const leftPillarVideoRef = useRef<HTMLVideoElement>(null);
     const rightPillarVideoRef = useRef<HTMLVideoElement>(null);
+    const viewerContainerRef = useRef<HTMLDivElement>(null);
+    const mapContainerRef = useRef<HTMLDivElement>(null);
 
     // Determine which camera to show based on gear (reverse = back camera)
     const isReversing = metadata?.gearState === 2; // GearState.REVERSE
@@ -86,6 +92,208 @@ export const ContentMode = forwardRef<ContentModeRef, ContentModeProps>(
         if (backVideoRef.current) backVideoRef.current.playbackRate = rate;
         if (leftPillarVideoRef.current) leftPillarVideoRef.current.playbackRate = rate;
         if (rightPillarVideoRef.current) rightPillarVideoRef.current.playbackRate = rate;
+      },
+      getDuration: () => {
+        return frontVideoRef.current?.duration || 0;
+      },
+      exportVideo: async (options: ExportOptions, onProgress?: (progress: ExportProgress) => void) => {
+        if (!frontVideoRef.current) {
+          throw new Error('No video loaded');
+        }
+
+        // Check WebCodecs support
+        if (!isWebCodecsSupported()) {
+          throw new Error('WebCodecs not supported. Please use Chrome or Edge browser.');
+        }
+
+        const duration = frontVideoRef.current.duration;
+        const frameInterval = 1 / options.fps;
+        const totalFrames = Math.ceil(duration * options.fps);
+        const { width, height } = options.resolution;
+
+        // Pause playback during export
+        frontVideoRef.current.pause();
+        backVideoRef.current?.pause();
+        leftPillarVideoRef.current?.pause();
+        rightPillarVideoRef.current?.pause();
+
+        onProgress?.({
+          stage: 'capturing',
+          progress: 0,
+          message: 'Initializing encoder...',
+        });
+
+        // Create the video exporter
+        const exporter = await createVideoExporter(options, onProgress);
+
+        // Create offscreen canvas for compositing
+        const canvas = new OffscreenCanvas(width, height);
+        const ctx = canvas.getContext('2d', { willReadFrequently: false })!;
+
+        // Get map canvas reference
+        const mapCanvas = mapContainerRef.current?.querySelector('.maplibregl-canvas') as HTMLCanvasElement | null;
+
+        // Capture frames by seeking through the video
+        for (let i = 0; i < totalFrames; i++) {
+          const time = i * frameInterval;
+          
+          // Seek all videos to the same time
+          frontVideoRef.current.currentTime = time;
+          if (backVideoRef.current) backVideoRef.current.currentTime = time;
+          if (leftPillarVideoRef.current) leftPillarVideoRef.current.currentTime = time;
+          if (rightPillarVideoRef.current) rightPillarVideoRef.current.currentTime = time;
+
+          // Wait for seek to complete
+          await new Promise<void>((resolve) => {
+            const onSeeked = () => {
+              frontVideoRef.current?.removeEventListener('seeked', onSeeked);
+              resolve();
+            };
+            frontVideoRef.current?.addEventListener('seeked', onSeeked);
+          });
+
+          // Get current telemetry for this frame (approximation - uses current metadata)
+          // In a perfect implementation, we'd have frame-by-frame telemetry
+          const frameMetadata = metadata;
+
+          // Determine which video to show based on gear state at this frame
+          const showBackCamera = frameMetadata?.gearState === 2;
+          const activeVideo = showBackCamera ? backVideoRef.current : frontVideoRef.current;
+          const showLeftPillar = frameMetadata?.blinkerOnLeft || false;
+          const showRightPillar = frameMetadata?.blinkerOnRight || false;
+
+          // Clear canvas
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, width, height);
+
+          // === Draw Video Section (Top Half) ===
+          const videoHeight = height / 2;
+          
+          if (activeVideo && activeVideo.readyState >= 2) {
+            // Draw main video (cover fit)
+            const videoAspect = activeVideo.videoWidth / activeVideo.videoHeight;
+            const targetAspect = width / videoHeight;
+            
+            let sx = 0, sy = 0, sw = activeVideo.videoWidth, sh = activeVideo.videoHeight;
+            
+            if (videoAspect > targetAspect) {
+              // Video is wider - crop sides
+              sw = activeVideo.videoHeight * targetAspect;
+              sx = (activeVideo.videoWidth - sw) / 2;
+            } else {
+              // Video is taller - crop top/bottom
+              sh = activeVideo.videoWidth / targetAspect;
+              sy = (activeVideo.videoHeight - sh) / 2;
+            }
+            
+            // Apply night sight filter if enabled
+            if (nightSightEnabled) {
+              ctx.filter = 'brightness(1.5) contrast(1.1)';
+            }
+            
+            ctx.drawImage(activeVideo, sx, sy, sw, sh, 0, 0, width, videoHeight);
+            ctx.filter = 'none';
+          }
+
+          // Draw pillar cameras if blinkers are on
+          const pillarWidth = width * 0.30;
+          const pillarHeight = pillarWidth * (9/16); // 16:9 aspect
+          const pillarY = videoHeight - pillarHeight - 12;
+          const pillarPadding = 12;
+
+          if (showLeftPillar && leftPillarVideoRef.current && leftPillarVideoRef.current.readyState >= 2) {
+            ctx.save();
+            // Draw rounded rect background
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+            roundedRect(ctx, pillarPadding - 2, pillarY - 2, pillarWidth + 4, pillarHeight + 4, 8);
+            ctx.fill();
+            
+            // Clip to rounded rect and draw video
+            ctx.beginPath();
+            roundedRect(ctx, pillarPadding, pillarY, pillarWidth, pillarHeight, 6);
+            ctx.clip();
+            
+            if (nightSightEnabled) ctx.filter = 'brightness(1.5) contrast(1.1)';
+            ctx.drawImage(leftPillarVideoRef.current, pillarPadding, pillarY, pillarWidth, pillarHeight);
+            ctx.filter = 'none';
+            ctx.restore();
+          }
+
+          if (showRightPillar && rightPillarVideoRef.current && rightPillarVideoRef.current.readyState >= 2) {
+            ctx.save();
+            const pillarX = width - pillarWidth - pillarPadding;
+            
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+            roundedRect(ctx, pillarX - 2, pillarY - 2, pillarWidth + 4, pillarHeight + 4, 8);
+            ctx.fill();
+            
+            ctx.beginPath();
+            roundedRect(ctx, pillarX, pillarY, pillarWidth, pillarHeight, 6);
+            ctx.clip();
+            
+            if (nightSightEnabled) ctx.filter = 'brightness(1.5) contrast(1.1)';
+            ctx.drawImage(rightPillarVideoRef.current, pillarX, pillarY, pillarWidth, pillarHeight);
+            ctx.filter = 'none';
+            ctx.restore();
+          }
+
+          // Draw camera label
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          roundedRect(ctx, 12, 12, 60, 24, 4);
+          ctx.fill();
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+          ctx.font = '600 12px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(showBackCamera ? 'REAR' : 'FRONT', 42, 24);
+
+          // === Draw Map Section (Bottom Half) ===
+          if (mapCanvas) {
+            try {
+              // Draw the map canvas to bottom half
+              ctx.drawImage(mapCanvas, 0, videoHeight, width, height - videoHeight);
+            } catch (e) {
+              // Map canvas might not be ready, fill with dark background
+              ctx.fillStyle = '#1a1a2e';
+              ctx.fillRect(0, videoHeight, width, height - videoHeight);
+            }
+          } else {
+            // No map available, fill with dark background
+            ctx.fillStyle = '#1a1a2e';
+            ctx.fillRect(0, videoHeight, width, height - videoHeight);
+          }
+
+          // === Draw HUD Overlay (positioned at junction of video/map) ===
+          renderHUDToCanvas(ctx, frameMetadata, width, height, { scale: width / 1080 });
+
+          // Add frame to encoder
+          await exporter.addFrame(canvas);
+
+          onProgress?.({
+            stage: 'capturing',
+            progress: Math.round(((i + 1) / totalFrames) * 80),
+            message: `Capturing frame ${i + 1}/${totalFrames}...`,
+          });
+        }
+
+        // Finish encoding and get the MP4
+        onProgress?.({
+          stage: 'encoding',
+          progress: 85,
+          message: 'Finalizing video...',
+        });
+
+        const mp4Blob = await exporter.finish();
+
+        // Download the file
+        const timestamp = event?.timestamp || Date.now();
+        downloadBlob(mp4Blob, `teslacam-export-${timestamp}.mp4`);
+
+        onProgress?.({
+          stage: 'finalizing',
+          progress: 100,
+          message: 'Complete!',
+        });
       },
     }));
     
@@ -155,6 +363,7 @@ export const ContentMode = forwardRef<ContentModeRef, ContentModeProps>(
       <div className="flex items-center justify-center overflow-hidden bg-black rounded-lg">
         {/* Viewer Container - 1:1 ratio, sized to fit available space */}
         <div 
+          ref={viewerContainerRef}
           className="relative aspect-square flex flex-col overflow-hidden"
           style={{ height: 'min(70vh, calc(100vh - 200px))', maxWidth: '100%' }}
         >
@@ -236,7 +445,7 @@ export const ContentMode = forwardRef<ContentModeRef, ContentModeProps>(
           </div>
 
           {/* Map Section - Bottom Half */}
-          <div className="relative flex-1 min-h-0">
+          <div ref={mapContainerRef} className="relative flex-1 min-h-0">
             <Map
               center={hasValidPosition ? [lng, lat] : [-122.4, 37.8]}
               zoom={zoom}
@@ -283,6 +492,28 @@ export const ContentMode = forwardRef<ContentModeRef, ContentModeProps>(
     );
   }
 );
+
+// Helper function to draw rounded rectangles
+function roundedRect(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number
+): void {
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + width - radius, y);
+  ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
+  ctx.lineTo(x + width, y + height - radius);
+  ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
+  ctx.lineTo(x + radius, y + height);
+  ctx.quadraticCurveTo(x, y + height, x, y + height - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
 
 // Component to handle map following with smooth animation
 function MapFollower({ lat, lng, zoom, hasValidPosition }: { lat: number; lng: number; zoom: number; hasValidPosition: boolean }) {
